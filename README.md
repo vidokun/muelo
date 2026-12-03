@@ -22,7 +22,17 @@ Switching accounts works like switching browser tabs — because that's exactly 
 
 ## Download
 
-Grab the latest build from [Releases](https://github.com/vidokun/muelo/releases).
+Grab the latest build from [Releases](https://github.com/vidokun/muelo/releases) — Windows, Linux and macOS builds are published together by GitHub Actions on every version tag.
+
+**Windows** — download the `-setup.exe` (NSIS) or `.msi` installer. WebView2 ships with Windows 10/11.
+
+**Linux** — one universal AppImage works on Debian, Ubuntu, Arch, Fedora and most other distributions. Install it (no sudo, everything lands in your home directory) with:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/vidokun/muelo/main/install.sh | sh
+```
+
+Prefer a native package? The release also carries a `.deb` and an `.rpm`, plus the raw `.AppImage` for manual installs. Only x86_64 Linux builds are published for now.
 
 The macOS build is not notarized yet, so on first launch macOS may refuse to open it. Right-click the app → **Open**, or run:
 
@@ -48,7 +58,8 @@ npm run tauri dev
 ## Platform status
 
 - **macOS (Apple Silicon)** — built and used daily.
-- **Windows / Linux** — supported by design (per-profile data directories instead of data-store identifiers); packaged builds are on the roadmap.
+- **Windows** — packaged builds (NSIS + MSI) on every release; per-profile WebView2 data directories.
+- **Linux** — packaged builds (AppImage + deb + rpm) on every release; per-profile data directories. The AppImage is the universal option — see the install script above.
 
 ## How it works
 

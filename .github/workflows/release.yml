@@ -1,0 +1,144 @@
+name: Release
+
+# Push a version tag (e.g. v0.1.1) to build all three platforms and publish
+# a single GitHub Release with every installer attached.
+# Run it manually (workflow_dispatch) to test the builds only — the test run
+# uploads build artifacts but does not create a release.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            os: macos-latest
+          - name: Windows
+            os: windows-latest
+          - name: Linux
+            os: ubuntu-22.04
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libsoup-3.0-dev \
+            libjavascriptcoregtk-4.1-dev \
+            patchelf \
+            file
+
+      - name: Install frontend dependencies
+        run: npm install
+
+      - name: Build the app
+        run: npm run build
+
+      - name: Collect installers
+        shell: python
+        run: |
+          import glob, os, shutil, subprocess, sys
+          out = os.path.join(os.getcwd(), "dist-artifacts")
+          os.makedirs(out, exist_ok=True)
+          bundle = os.path.join("src-tauri", "target", "release", "bundle")
+          patterns = ["*.dmg", "*.msi", "*.exe", "*.deb", "*.rpm", "*.AppImage"]
+          found = []
+          for pat in patterns:
+              for f in glob.glob(os.path.join(bundle, "**", pat), recursive=True):
+                  shutil.copy(f, out)
+                  found.append(f)
+          if sys.platform == "darwin":
+              for app in glob.glob(os.path.join(bundle, "macos", "*.app")):
+                  name = os.path.splitext(os.path.basename(app))[0]
+                  zip_path = os.path.join(out, name + "-macos.zip")
+                  subprocess.run(["ditto", "-c", "-k", "--keepParent", app, zip_path], check=True)
+                  found.append(zip_path)
+          if not found:
+              print("No installers found under", bundle)
+              sys.exit(1)
+          # Checksums for every installer (install.sh verifies the AppImage).
+          for f in sorted(glob.glob(os.path.join(out, "*"))):
+              if f.endswith(".sha256"):
+                  continue
+              import hashlib
+              h = hashlib.sha256()
+              with open(f, "rb") as fh:
+                  for chunk in iter(lambda: fh.read(1 << 20), b""):
+                      h.update(chunk)
+              with open(f + ".sha256", "w") as fh:
+                  fh.write(h.hexdigest() + "  " + os.path.basename(f) + "\n")
+          print("Collected:", os.listdir(out))
+
+      - name: Upload installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: muelo-${{ matrix.name }}
+          path: dist-artifacts/*
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download all installers
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Show release files
+        run: ls -la dist
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: Muelo ${{ github.ref_name }}
+          draft: false
+          files: dist/*
+          body: |
+            ## Downloads
+
+            - **Windows** — download the `-setup.exe` (NSIS) or `.msi` installer. WebView2 is included with Windows 10/11.
+            - **Linux** — easiest via the universal AppImage installer script (works on Debian, Ubuntu, Arch, Fedora, …):
+
+              ```sh
+              curl -fsSL https://raw.githubusercontent.com/vidokun/muelo/main/install.sh | sh
+              ```
+
+              Or grab the `.AppImage`, `.deb` or `.rpm` below manually.
+            - **macOS (Apple Silicon)** — download the `-macos.zip` or `.dmg`. The build is not notarized yet: right-click the app → **Open**, or run `xattr -dr com.apple.quarantine /Applications/Muelo.app`.
+
+            Every file ships with a matching `.sha256` checksum.
