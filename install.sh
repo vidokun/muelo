@@ -49,9 +49,12 @@ else
     || fail "could not fetch the latest release info"
 fi
 
-# Pull the first .AppImage download URL out of the JSON without needing jq.
+# Pull Muelo's own .AppImage download URL out of the JSON without needing
+# jq. Matching the product name matters: a release must never hand out a
+# similarly-suffixed tool by accident.
 APPIMAGE_URL="$(printf '%s' "$RELEASE_JSON" \
-  | grep -o '"browser_download_url": *"[^"]*\.AppImage"' \
+  | grep -o '"browser_download_url": *"[^"]*"' \
+  | grep -i 'Muelo[^"]*\.AppImage"' \
   | head -n 1 \
   | sed 's/.*": *"//; s/"$//')"
 

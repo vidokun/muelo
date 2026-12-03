@@ -75,6 +75,11 @@ jobs:
           found = []
           for pat in patterns:
               for f in glob.glob(os.path.join(bundle, "**", pat), recursive=True):
+                  # Only Muelo's own installers — the AppImage bundler leaves
+                  # its linuxdeploy tooling next to the output, and those
+                  # *.AppImage tools must never reach a release.
+                  if not os.path.basename(f).startswith("Muelo"):
+                      continue
                   shutil.copy(f, out)
                   found.append(f)
           if sys.platform == "darwin":
