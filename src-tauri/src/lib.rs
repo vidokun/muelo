@@ -1,0 +1,654 @@
+//! Muelo (Muse Easy Login) - a multi-profile browser for muse.ai.
+//!
+//! Every profile is a separate `Profile` record in `profiles.json` and, more
+//! importantly, a separate webview data store. On macOS the isolation key is
+//! the profile UUID handed to `WebviewBuilder::data_store_identifier`; on
+//! Windows and Linux the same UUID becomes a dedicated WebView2 data
+//! directory under the app data folder. Nothing is shared between profiles.
+
+use std::{
+    collections::HashMap,
+    fs,
+    hash::{BuildHasher, Hasher},
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use serde::{Deserialize, Serialize};
+use tauri::{
+    webview::{NewWindowResponse, WebviewBuilder},
+    AppHandle, LogicalPosition, LogicalSize, Manager, PhysicalPosition, PhysicalSize, State,
+    Webview, WebviewUrl, Window, WindowEvent,
+};
+
+/// Label of the child webview that renders muse.ai inside the main window.
+const PROFILE_WEBVIEW_LABEL: &str = "profile-webview";
+/// Height of the frontend toolbar. The browser webview starts below it.
+const TOOLBAR_HEIGHT: f64 = 52.0;
+const START_URL: &str = "https://muse.ai";
+const ACCENTS: [&str; 6] = ["coral", "teal", "amber", "violet", "blue", "green"];
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Profile {
+    pub id: String,
+    pub name: String,
+    pub accent: String,
+    pub created_at: String,
+    pub last_used_at: Option<String>,
+}
+
+impl Profile {
+    fn new(name: String, accent: String) -> Self {
+        Self {
+            id: new_uuid(),
+            name,
+            accent,
+            created_at: now_iso8601(),
+            last_used_at: None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct AppState {
+    profiles: Mutex<Vec<Profile>>,
+    open_profile: Mutex<Option<String>>,
+    browsers: Mutex<HashMap<String, Webview>>,
+    viewport_height: Mutex<Option<f64>>,
+}
+
+fn state_error() -> String {
+    "Profile state is unavailable".to_string()
+}
+
+fn profiles_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|err| format!("Cannot resolve app data directory: {err}"))?;
+    Ok(dir.join("profiles.json"))
+}
+
+/// Per-profile WebView2 / WebKitGTK data directory on Windows and Linux.
+fn profile_dir(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|err| format!("Cannot resolve app data directory: {err}"))?;
+    Ok(dir.join("profiles").join(id))
+}
+
+fn load_profiles(app: &AppHandle) -> Vec<Profile> {
+    let Ok(path) = profiles_path(app) else {
+        return Vec::new();
+    };
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn save_profiles(app: &AppHandle, profiles: &[Profile]) -> Result<(), String> {
+    let path = profiles_path(app)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|err| format!("Cannot create data directory: {err}"))?;
+    }
+    let pretty = serde_json::to_string_pretty(profiles)
+        .map_err(|err| format!("Cannot serialize profiles: {err}"))?;
+    fs::write(&path, pretty).map_err(|err| format!("Cannot write profiles: {err}"))
+}
+
+
+
+#[tauri::command]
+fn report_viewport(state: State<'_, AppState>, height: f64) {
+    if height > 0.0 {
+        if let Ok(mut guard) = state.viewport_height.lock() {
+            *guard = Some(height);
+        }
+    }
+}
+
+#[tauri::command]
+fn list_profiles(state: State<'_, AppState>) -> Result<Vec<Profile>, String> {
+    let profiles = state.profiles.lock().map_err(|_| state_error())?;
+    Ok(profiles.clone())
+}
+
+#[tauri::command]
+fn add_profile(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    name: String,
+    accent: String,
+) -> Result<Profile, String> {
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return Err("Profile name cannot be empty".into());
+    }
+    if name.chars().count() > 40 {
+        return Err("Profile name must be 40 characters or fewer".into());
+    }
+    let accent = if ACCENTS.contains(&accent.as_str()) {
+        accent
+    } else {
+        "coral".to_string()
+    };
+
+    let profile = Profile::new(name, accent);
+    let mut profiles = state.profiles.lock().map_err(|_| state_error())?;
+    profiles.push(profile.clone());
+    save_profiles(&app, &profiles)?;
+    Ok(profile)
+}
+
+#[tauri::command]
+fn rename_profile(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    name: String,
+) -> Result<Profile, String> {
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return Err("Profile name cannot be empty".into());
+    }
+    if name.chars().count() > 40 {
+        return Err("Profile name must be 40 characters or fewer".into());
+    }
+
+    let mut profiles = state.profiles.lock().map_err(|_| state_error())?;
+    let profile = profiles
+        .iter_mut()
+        .find(|profile| profile.id == id)
+        .ok_or_else(|| "Profile not found".to_string())?;
+    profile.name = name;
+    let updated = profile.clone();
+    save_profiles(&app, &profiles)?;
+    Ok(updated)
+}
+
+#[tauri::command]
+fn delete_profile(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), String> {
+    if !is_uuid(&id) {
+        return Err("Invalid profile id".into());
+    }
+
+    {
+        let profiles = state.profiles.lock().map_err(|_| state_error())?;
+        if !profiles.iter().any(|profile| profile.id == id) {
+            return Err("Profile not found".into());
+        }
+    }
+
+    close_profile_webview(&state, &id);
+
+    // Remove the on-disk store first: if that fails the profile stays listed
+    // and the user can retry instead of losing the entry silently.
+    let dir = profile_dir(&app, &id)?;
+    if dir.exists() {
+        fs::remove_dir_all(&dir).map_err(|err| format!("Cannot remove profile data: {err}"))?;
+    }
+
+    #[cfg(target_os = "macos")]
+    remove_macos_store(&id);
+
+    let mut profiles = state.profiles.lock().map_err(|_| state_error())?;
+    profiles.retain(|profile| profile.id != id);
+    save_profiles(&app, &profiles)?;
+    Ok(())
+}
+
+#[tauri::command]
+#[allow(deprecated)]
+async fn open_profile(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Profile, String> {
+    let profile = {
+        let profiles = state.profiles.lock().map_err(|_| state_error())?;
+        profiles
+            .iter()
+            .find(|profile| profile.id == id)
+            .cloned()
+            .ok_or_else(|| "Profile not found".to_string())?
+    };
+
+    // Tab model: an opened profile keeps its webview alive. Switching
+    // tabs only moves webviews around; nothing reloads, so the page,
+    // scroll position and any in-progress work survive the switch.
+    let existing = {
+        let browsers = state.browsers.lock().map_err(|_| state_error())?;
+        browsers.get(&profile.id).cloned()
+    };
+    if let Some(webview) = existing {
+        activate(&app, &state, &profile.id, &webview);
+    } else {
+        let window = app
+            .get_window("main")
+            .ok_or_else(|| "Main window not found".to_string())?;
+        let (width, height) = window_logical_size(&window)?;
+        let label = format!("browser-{}", &profile.id[..8.min(profile.id.len())]);
+
+        let mut builder = WebviewBuilder::new(
+            &label,
+            WebviewUrl::External(
+                START_URL
+                    .parse()
+                    .map_err(|_| "Invalid start URL".to_string())?,
+            ),
+        )
+        .incognito(false);
+
+        // A popup must never escape into a webview without the profile's
+        // store: load the requested URL in this profile's webview instead.
+        let popup_handle = app.clone();
+        let popup_label = label.clone();
+        builder = builder.on_new_window(move |url, _features| {
+            let handle = popup_handle.clone();
+            let eval_handle = handle.clone();
+            let label = popup_label.clone();
+            let target = serde_json::to_string(url.as_str()).unwrap_or_else(|_| "\"\"".into());
+            let _ = handle.run_on_main_thread(move || {
+                if let Some(webview) = eval_handle.get_webview(&label) {
+                    let _ = webview.eval(format!("window.location.assign({target});"));
+                }
+            });
+            NewWindowResponse::Deny
+        });
+
+        #[cfg(target_os = "macos")]
+        {
+            builder = builder.data_store_identifier(uuid_bytes(&profile.id)?);
+        }
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        {
+            let data_dir = profile_dir(&app, &profile.id)?;
+            fs::create_dir_all(&data_dir)
+                .map_err(|err| format!("Cannot create profile data directory: {err}"))?;
+            builder = builder.data_directory(data_dir);
+        }
+
+        let browser = window
+            .add_child(
+                builder,
+                LogicalPosition::new(0.0, TOOLBAR_HEIGHT),
+                LogicalSize::new(width, (height - TOOLBAR_HEIGHT).max(1.0)),
+            )
+            .map_err(|err| format!("Cannot create profile webview: {err}"))?;
+
+        {
+            let mut browsers = state.browsers.lock().map_err(|_| state_error())?;
+            browsers.insert(profile.id.clone(), browser.clone());
+        }
+        activate(&app, &state, &profile.id, &browser);
+    }
+
+    let updated = {
+        let mut profiles = state.profiles.lock().map_err(|_| state_error())?;
+        let entry = profiles
+            .iter_mut()
+            .find(|entry| entry.id == profile.id)
+            .ok_or_else(|| "Profile not found".to_string())?;
+        entry.last_used_at = Some(now_iso8601());
+        let updated = entry.clone();
+        save_profiles(&app, &profiles)?;
+        updated
+    };
+
+    Ok(updated)
+}
+
+#[tauri::command]
+fn close_profile(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    if let Ok(browsers) = state.browsers.lock() {
+        for webview in browsers.values() {
+            park_webview(&app, webview);
+        }
+    }
+    let mut current = state.open_profile.lock().map_err(|_| state_error())?;
+    *current = None;
+    Ok(())
+}
+
+#[tauri::command]
+fn browser_nav(state: State<'_, AppState>, action: String) -> Result<(), String> {
+    let current = state
+        .open_profile
+        .lock()
+        .map_err(|_| state_error())?
+        .clone()
+        .ok_or_else(|| "No profile is open".to_string())?;
+    let webview = state
+        .browsers
+        .lock()
+        .map_err(|_| state_error())?
+        .get(&current)
+        .cloned()
+        .ok_or_else(|| "No profile is open".to_string())?;
+
+    let script = match action.as_str() {
+        "back" => "history.back()",
+        "forward" => "history.forward()",
+        "reload" => "location.reload()",
+        other => return Err(format!("Unsupported navigation action: {other}")),
+    };
+
+    webview
+        .eval(script)
+        .map_err(|err| format!("Cannot talk to the profile webview: {err}"))
+}
+
+fn park_webview(app: &AppHandle, webview: &Webview) {
+    if let Some(window) = app.get_window("main") {
+        if let Ok(inner) = window.inner_size() {
+            let _ = webview.set_position(PhysicalPosition::new(0, inner.height as i32 + 200));
+        }
+    }
+}
+
+fn activate(app: &AppHandle, state: &AppState, id: &str, webview: &Webview) {
+    if let Ok(browsers) = state.browsers.lock() {
+        for (profile_id, other) in browsers.iter() {
+            if profile_id != id {
+                park_webview(app, other);
+            }
+        }
+    }
+    layout_browser_physical(app, webview);
+    if let Ok(mut current) = state.open_profile.lock() {
+        *current = Some(id.to_string());
+    }
+}
+
+fn close_profile_webview(state: &AppState, id: &str) {
+    let webview = {
+        let Ok(mut browsers) = state.browsers.lock() else {
+            return;
+        };
+        browsers.remove(id)
+    };
+    if let Some(webview) = webview {
+        let _ = webview.close();
+    }
+    if let Ok(mut current) = state.open_profile.lock() {
+        if current.as_deref() == Some(id) {
+            *current = None;
+        }
+    }
+}
+
+fn window_logical_size(window: &Window) -> Result<(f64, f64), String> {
+    let size = window
+        .inner_size()
+        .map_err(|err| format!("Cannot read window size: {err}"))?;
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let logical = size.to_logical::<f64>(scale);
+    Ok((logical.width, logical.height))
+}
+
+/// Keeps the browser webview below the fixed 52px toolbar on every resize.
+/// Tauri's `auto_resize` scales positions proportionally, which would move the
+/// toolbar boundary, so the bounds are recomputed explicitly here.
+/// Position the profile webview in PHYSICAL pixels.
+///
+/// wry does not scale the position passed to `add_child` / `set_position`
+/// on Retina displays (the logical value lands as raw device pixels, so
+/// the webview starts halfway up the toolbar), while sizes ARE scaled.
+/// Computing the frame from `inner_size()` (already physical) and the
+/// window's scale factor keeps the webview glued to the toolbar's bottom
+/// edge on both 1x and 2x displays.
+fn layout_browser_physical(app: &AppHandle, webview: &Webview) {
+    let Some(window) = app.get_window("main") else {
+        return;
+    };
+    let Ok(inner) = window.inner_size() else {
+        return;
+    };
+    let scale = window.scale_factor().unwrap_or(1.0);
+    // The main webview's page is inset from the top of its frame by the
+    // macOS safe area (roughly the title bar height), so in window
+    // coordinates the toolbar's bottom edge sits at TOOLBAR_HEIGHT +
+    // inset, not at TOOLBAR_HEIGHT. The frontend reports its layout
+    // viewport height; frame height minus viewport height is the inset.
+    // This self-calibrates on any display and macOS version.
+    let inset = app
+        .try_state::<AppState>()
+        .and_then(|state| state.viewport_height.lock().ok().and_then(|guard| *guard))
+        .map(|viewport| ((inner.height as f64 / scale) - viewport).max(0.0))
+        .unwrap_or(0.0);
+    let top_physical = ((TOOLBAR_HEIGHT + inset) * scale).round() as i32;
+    let height = inner
+        .height
+        .saturating_sub(top_physical.max(0) as u32)
+        .max(1);
+    let _ = webview.set_position(PhysicalPosition::new(0, top_physical));
+    let _ = webview.set_size(PhysicalSize::new(inner.width, height));
+}
+
+fn layout_browser(app: &AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let current = {
+        let Ok(guard) = state.open_profile.lock() else {
+            return;
+        };
+        guard.clone()
+    };
+    let Ok(browsers) = state.browsers.lock() else {
+        return;
+    };
+    for (profile_id, webview) in browsers.iter() {
+        if current.as_deref() == Some(profile_id.as_str()) {
+            layout_browser_physical(app, webview);
+        } else {
+            park_webview(app, webview);
+        }
+    }
+}
+
+fn install_resize_handler(app: &AppHandle) {
+    let Some(window) = app.get_window("main") else {
+        return;
+    };
+    let handle = app.clone();
+    window.on_window_event(move |event| {
+        if matches!(event, WindowEvent::Resized(_)) {
+            layout_browser(&handle);
+        }
+    });
+}
+
+/// Best-effort removal of the WebKit store created for a profile UUID.
+/// WebKit owns this directory; the app only removes it while no webview uses it.
+#[cfg(target_os = "macos")]
+fn remove_macos_store(profile_id: &str) {
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
+    let base = PathBuf::from(home)
+        .join("Library/WebKit/id.dokun.easyloginmuse/WebsiteDataStore");
+
+    let mut candidates = vec![
+        profile_id.to_uppercase(),
+        profile_id.to_string(),
+        profile_id.to_lowercase(),
+    ];
+    candidates.dedup();
+
+    for candidate in candidates {
+        let path = base.join(candidate);
+        if path.is_dir() {
+            let _ = fs::remove_dir_all(path);
+            break;
+        }
+    }
+}
+
+fn is_uuid(id: &str) -> bool {
+    id.len() == 36
+        && id.chars().enumerate().all(|(index, character)| match index {
+            8 | 13 | 18 | 23 => character == '-',
+            _ => character.is_ascii_hexdigit(),
+        })
+}
+
+fn uuid_bytes(id: &str) -> Result<[u8; 16], String> {
+    if !is_uuid(id) {
+        return Err("Profile id is not a valid UUID".into());
+    }
+    let hex: String = id.chars().filter(|character| *character != '-').collect();
+    let mut bytes = [0u8; 16];
+    for (index, slot) in bytes.iter_mut().enumerate() {
+        let start = index * 2;
+        *slot = u8::from_str_radix(&hex[start..start + 2], 16)
+            .map_err(|_| "Profile id is not a valid UUID".to_string())?;
+    }
+    Ok(bytes)
+}
+
+/// UUID v4 formatted id. Entropy comes from the OS-seeded `RandomState` plus a
+/// monotonic counter, so no extra crate is needed for a 122-bit random value.
+fn new_uuid() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+
+    let mut first = std::collections::hash_map::RandomState::new().build_hasher();
+    first.write_u128(nanos);
+    first.write_u64(counter);
+    first.write_u32(std::process::id());
+    let a = first.finish();
+
+    let mut second = std::collections::hash_map::RandomState::new().build_hasher();
+    second.write_u64(a);
+    second.write_u128(nanos ^ 0x9e37_79b9_7f4a_7c15);
+    let b = second.finish();
+
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&a.to_be_bytes());
+    bytes[8..].copy_from_slice(&b.to_be_bytes());
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+
+    let hex = bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+fn now_iso8601() -> String {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+    format_iso8601(seconds)
+}
+
+fn format_iso8601(seconds: i64) -> String {
+    let days = seconds.div_euclid(86_400);
+    let remainder = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        remainder / 3_600,
+        (remainder % 3_600) / 60,
+        remainder % 60
+    )
+}
+
+/// Howard Hinnant's days-to-civil-date algorithm.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = (z - era * 146_097) as u32;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era as i64 + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    };
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .setup(|app| {
+            let profiles = load_profiles(app.handle());
+            app.manage(AppState {
+                profiles: Mutex::new(profiles),
+                open_profile: Mutex::new(None),
+                browsers: Mutex::new(HashMap::new()),
+                viewport_height: Mutex::new(None),
+            });
+            install_resize_handler(app.handle());
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            list_profiles,
+            report_viewport,
+            add_profile,
+            rename_profile,
+            delete_profile,
+            open_profile,
+            close_profile,
+            browser_nav
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Easy Login Muse");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uuid_round_trips_to_bytes() {
+        let id = new_uuid();
+        assert_eq!(id.len(), 36);
+        let bytes = uuid_bytes(&id).expect("generated uuid must parse");
+        assert_eq!(bytes[6] >> 4, 4);
+        assert_eq!(bytes[8] >> 6, 2);
+    }
+
+    #[test]
+    fn uuid_bytes_rejects_invalid_ids() {
+        assert!(uuid_bytes("not-a-uuid").is_err());
+        assert!(uuid_bytes("../../../../etc/passwd").is_err());
+        assert!(!is_uuid("00000000-0000-4000-8000-00000000000/"));
+    }
+
+    #[test]
+    fn iso8601_matches_known_timestamp() {
+        assert_eq!(format_iso8601(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_iso8601(1_765_000_000), "2025-12-06T05:46:40Z");
+    }
+}

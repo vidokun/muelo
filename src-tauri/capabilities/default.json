@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Capability for the Easy Login Muse main window and profile browser",
+  "windows": ["main"],
+  "webviews": ["main"],
+  "permissions": ["core:default"]
+}

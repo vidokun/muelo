@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Muelo — Muse Easy Login</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400..800&family=DM+Sans:ital,opsz,wght@0,9..40,300..700;1,9..40,300..700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body data-view="home">
+    <section class="home-screen" id="home-screen" aria-label="Profiles">
+      <header class="home-header">
+        <div class="home-heading">
+          <p class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span>Muse Easy Login</p>
+          <h1>Muelo</h1>
+          <p class="home-sub">One isolated Muse session per profile. Cookies and storage never mix.</p>
+        </div>
+        <button class="btn btn-primary" id="add-profile" type="button">
+          <span class="btn-icon" aria-hidden="true"></span>
+          Add profile
+        </button>
+      </header>
+
+      <main class="home-main">
+        <div class="profile-grid" id="profile-grid" aria-live="polite"></div>
+        <div class="empty-state" id="empty-state" hidden>
+          <div class="empty-art" aria-hidden="true">
+            <span class="empty-avatar accent-coral">A</span>
+            <span class="empty-avatar accent-teal">B</span>
+            <span class="empty-avatar accent-amber">C</span>
+          </div>
+          <h2>No profiles yet</h2>
+          <p>Create a profile to open its own private, persistent Muse session.</p>
+          <button class="btn btn-primary" id="add-profile-empty" type="button">
+            <span class="btn-icon" aria-hidden="true"></span>
+            Add profile
+          </button>
+        </div>
+      </main>
+
+      <footer class="home-footer">
+        <span class="footer-dot" aria-hidden="true"></span>
+        Each profile keeps its own cookies, local storage and cache.
+      </footer>
+    </section>
+
+    <section class="browser-screen" id="browser-screen" aria-label="Profile browser" hidden>
+      <div class="browser-toolbar">
+        <div class="toolbar-group">
+          <button class="tool-btn" data-nav="back" type="button" aria-label="Back" title="Back"></button>
+          <button class="tool-btn" data-nav="forward" type="button" aria-label="Forward" title="Forward"></button>
+          <button class="tool-btn" data-nav="reload" type="button" aria-label="Reload" title="Reload"></button>
+        </div>
+        <div class="tab-strip" id="tab-strip" role="tablist" aria-label="Profiles"></div>
+        <div class="toolbar-end">
+          <button class="btn btn-ghost" id="back-to-profiles" type="button">
+            <span class="btn-grid-icon" aria-hidden="true"></span>
+            Profiles
+          </button>
+        </div>
+      </div>
+      <div class="browser-stage" id="browser-stage">
+        <span class="stage-pulse" aria-hidden="true"></span>
+        <p>Opening your isolated Muse session…</p>
+      </div>
+    </section>
+
+    <div id="modal-root"></div>
+    <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+    <script type="module" src="main.js"></script>
+  </body>
+</html>
