@@ -29,7 +29,55 @@ use tauri::{
 const PROFILE_WEBVIEW_LABEL: &str = "profile-webview";
 /// Height of the frontend toolbar. The browser webview starts below it.
 const TOOLBAR_HEIGHT: f64 = 52.0;
+/// Height of the slim credit bar at the bottom of the browser view.
+/// The browser webview ends above it.
+const BOTTOM_BAR_HEIGHT: f64 = 28.0;
 const START_URL: &str = "https://muse.ai";
+
+/// Hosts that may load INSIDE a profile webview: Muse itself, plus the
+/// sign-in providers its login flow redirects through. Every other link
+/// is handed to the system browser, so a profile session can never be
+/// navigated away from Muse by a stray link.
+fn is_allowed_in_app_host(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    host == "muse.ai"
+        || host.ends_with(".muse.ai")
+        || matches!(
+            host.as_str(),
+            "accounts.google.com"
+                | "appleid.apple.com"
+                | "login.microsoftonline.com"
+                | "accounts.meta.com"
+                | "github.com"
+                | "facebook.com"
+        )
+        || host.ends_with(".facebook.com")
+}
+
+/// Open a URL in the user's default browser (never inside the app).
+fn open_in_system_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+/// Frontend entry point for the footer credit link. Only vidokun.com may
+/// be opened this way — this is not a general-purpose URL opener.
+#[tauri::command]
+fn open_credit_link() {
+    open_in_system_browser("https://vidokun.com");
+}
 const ACCENTS: [&str; 6] = ["coral", "teal", "amber", "violet", "blue", "green"];
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -250,11 +298,40 @@ async fn open_profile(
         )
         .incognito(false);
 
+        // Muse is locked in: a main-frame navigation to any host outside
+        // the allowlist is blocked and the link is handed to the system
+        // browser instead, so the profile session never leaves Muse.
+        builder = builder.on_navigation(|url| {
+            if url.scheme() == "about" {
+                return true;
+            }
+            match url.host_str() {
+                Some(host) if is_allowed_in_app_host(host) => true,
+                _ => {
+                    if matches!(url.scheme(), "http" | "https") {
+                        open_in_system_browser(url.as_str());
+                    }
+                    false
+                }
+            }
+        });
+
         // A popup must never escape into a webview without the profile's
-        // store: load the requested URL in this profile's webview instead.
+        // store. Allowlisted popups (sign-in flows) load in this profile's
+        // webview; every other new-window link opens in the system browser.
         let popup_handle = app.clone();
         let popup_label = label.clone();
         builder = builder.on_new_window(move |url, _features| {
+            let allowed = url
+                .host_str()
+                .map(is_allowed_in_app_host)
+                .unwrap_or(false);
+            if !allowed {
+                if matches!(url.scheme(), "http" | "https") {
+                    open_in_system_browser(url.as_str());
+                }
+                return NewWindowResponse::Deny;
+            }
             let handle = popup_handle.clone();
             let eval_handle = handle.clone();
             let label = popup_label.clone();
@@ -428,9 +505,13 @@ fn layout_browser_physical(app: &AppHandle, webview: &Webview) {
         .map(|viewport| ((inner.height as f64 / scale) - viewport).max(0.0))
         .unwrap_or(0.0);
     let top_physical = ((TOOLBAR_HEIGHT + inset) * scale).round() as i32;
+    // Leave room at the bottom for the credit bar, which lives in the main
+    // webview's page and must stay visible below the browser webview.
+    let bottom_physical = (BOTTOM_BAR_HEIGHT * scale).round() as u32;
     let height = inner
         .height
         .saturating_sub(top_physical.max(0) as u32)
+        .saturating_sub(bottom_physical)
         .max(1);
     let _ = webview.set_position(PhysicalPosition::new(0, top_physical));
     let _ = webview.set_size(PhysicalSize::new(inner.width, height));
@@ -620,7 +701,8 @@ pub fn run() {
             delete_profile,
             open_profile,
             close_profile,
-            browser_nav
+            browser_nav,
+            open_credit_link
         ])
         .run(tauri::generate_context!())
         .expect("error while running Easy Login Muse");
@@ -644,6 +726,18 @@ mod tests {
         assert!(uuid_bytes("not-a-uuid").is_err());
         assert!(uuid_bytes("../../../../etc/passwd").is_err());
         assert!(!is_uuid("00000000-0000-4000-8000-00000000000/"));
+    }
+
+    #[test]
+    fn in_app_host_allowlist_locks_to_muse_and_sign_in() {
+        assert!(is_allowed_in_app_host("muse.ai"));
+        assert!(is_allowed_in_app_host("chat.muse.ai"));
+        assert!(is_allowed_in_app_host("MUSE.AI"));
+        assert!(is_allowed_in_app_host("accounts.google.com"));
+        assert!(!is_allowed_in_app_host("google.com"));
+        assert!(!is_allowed_in_app_host("example.com"));
+        assert!(!is_allowed_in_app_host("muse.ai.evil.example"));
+        assert!(!is_allowed_in_app_host("notmuse.ai"));
     }
 
     #[test]

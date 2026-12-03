@@ -464,6 +464,12 @@ function bindEvents() {
 
   document.getElementById("back-to-profiles").addEventListener("click", closeProfile);
 
+  document.querySelectorAll(".credit-link").forEach((button) => {
+    button.addEventListener("click", () => {
+      invoke("open_credit_link").catch(() => {});
+    });
+  });
+
   document.querySelectorAll("[data-nav]").forEach((button) => {
     button.innerHTML = ICONS[button.dataset.nav];
     button.addEventListener("click", () => navigate(button.dataset.nav));

@@ -1,6 +1,6 @@
 [package]
 name = "easy-login-muse"
-version = "0.1.1"
+version = "0.1.2"
 description = "Muelo - Muse Easy Login: isolated multi-profile browser for muse.ai"
 authors = ["dokun"]
 edition = "2021"
