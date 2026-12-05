@@ -785,6 +785,8 @@ fn layout_browser(app: &AppHandle) {
     };
     // The open profile shows its popup sub-tab on top when one exists;
     // its main webview is parked underneath until the popup closes.
+    // Snapshots are cloned out of the locks first: holding an if-let
+    // scrutinee guard here trips Rust's temporary-lifetime rules.
     let open_popup = current.as_ref().and_then(|id| {
         state
             .popups
@@ -792,22 +794,38 @@ fn layout_browser(app: &AppHandle) {
             .ok()
             .and_then(|popups| popups.get(id).cloned())
     });
-    if let Ok(browsers) = state.browsers.lock() {
-        for (profile_id, webview) in browsers.iter() {
-            if current.as_deref() == Some(profile_id.as_str()) && open_popup.is_none() {
-                layout_browser_physical(app, webview);
-            } else {
-                park_webview(app, webview);
-            }
+    let browsers_snapshot: Vec<(String, Webview)> = state
+        .browsers
+        .lock()
+        .map(|guard| {
+            guard
+                .iter()
+                .map(|(id, webview)| (id.clone(), webview.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    for (profile_id, webview) in &browsers_snapshot {
+        if current.as_deref() == Some(profile_id.as_str()) && open_popup.is_none() {
+            layout_browser_physical(app, webview);
+        } else {
+            park_webview(app, webview);
         }
     }
-    if let Ok(popups) = state.popups.lock() {
-        for (profile_id, webview) in popups.iter() {
-            if current.as_deref() == Some(profile_id.as_str()) {
-                layout_webview_physical(app, webview, POPUP_BAR_HEIGHT);
-            } else {
-                park_webview(app, webview);
-            }
+    let popups_snapshot: Vec<(String, Webview)> = state
+        .popups
+        .lock()
+        .map(|guard| {
+            guard
+                .iter()
+                .map(|(id, webview)| (id.clone(), webview.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    for (profile_id, webview) in &popups_snapshot {
+        if current.as_deref() == Some(profile_id.as_str()) {
+            layout_webview_physical(app, webview, POPUP_BAR_HEIGHT);
+        } else {
+            park_webview(app, webview);
         }
     }
 }
