@@ -29,9 +29,6 @@ use tauri::{
 const PROFILE_WEBVIEW_LABEL: &str = "profile-webview";
 /// Height of the frontend toolbar. The browser webview starts below it.
 const TOOLBAR_HEIGHT: f64 = 52.0;
-/// Height of the slim credit bar at the bottom of the browser view.
-/// The browser webview ends above it.
-const BOTTOM_BAR_HEIGHT: f64 = 28.0;
 /// Height of the popup bar shown above a popup sub-tab. The popup webview
 /// starts below toolbar + this bar.
 const POPUP_BAR_HEIGHT: f64 = 36.0;
@@ -201,6 +198,7 @@ fn open_popup(app: &AppHandle, profile_id: &str, url: tauri::Url) -> Result<(), 
 
     let mut builder = WebviewBuilder::new(&label, WebviewUrl::External(url.clone()))
         .incognito(false)
+        .disable_drag_drop_handler()
         .on_permission_request(|_webview, kind| media_permission_response(kind));
 
     // Inside the popup sub-tab the user is in control: any http(s) page
@@ -264,7 +262,7 @@ fn open_popup(app: &AppHandle, profile_id: &str, url: tauri::Url) -> Result<(), 
             LogicalPosition::new(0.0, TOOLBAR_HEIGHT + POPUP_BAR_HEIGHT),
             LogicalSize::new(
                 width,
-                (height - TOOLBAR_HEIGHT - POPUP_BAR_HEIGHT - BOTTOM_BAR_HEIGHT).max(1.0),
+                (height - TOOLBAR_HEIGHT - POPUP_BAR_HEIGHT).max(1.0),
             ),
         )
         .map_err(|err| format!("Cannot create popup webview: {err}"))?;
@@ -544,6 +542,12 @@ async fn open_profile(
             ),
         )
         .incognito(false)
+        // The window-level dragDropEnabled flag does NOT cover child
+        // webviews: each WebviewBuilder installs Tauri's own drag-drop
+        // handler, which consumes file drops before the page sees them.
+        // Disabling it per webview lets drops fall through to the webview's
+        // native handling, so Muse's HTML5 upload zones receive the files.
+        .disable_drag_drop_handler()
         .on_permission_request(|_webview, kind| media_permission_response(kind));
 
         // Muse is locked in: a main-frame navigation to any host outside
@@ -761,13 +765,9 @@ fn layout_webview_physical(app: &AppHandle, webview: &Webview, extra_top: f64) {
         .map(|viewport| ((inner.height as f64 / scale) - viewport).max(0.0))
         .unwrap_or(0.0);
     let top_physical = ((TOOLBAR_HEIGHT + extra_top + inset) * scale).round() as i32;
-    // Leave room at the bottom for the credit bar, which lives in the main
-    // webview's page and must stay visible below the browser webview.
-    let bottom_physical = (BOTTOM_BAR_HEIGHT * scale).round() as u32;
     let height = inner
         .height
         .saturating_sub(top_physical.max(0) as u32)
-        .saturating_sub(bottom_physical)
         .max(1);
     let _ = webview.set_position(PhysicalPosition::new(0, top_physical));
     let _ = webview.set_size(PhysicalSize::new(inner.width, height));
