@@ -20,9 +20,9 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use tauri::{
-    webview::{NewWindowResponse, WebviewBuilder},
-    AppHandle, LogicalPosition, LogicalSize, Manager, PhysicalPosition, PhysicalSize, State,
-    Webview, WebviewUrl, Window, WindowEvent,
+    webview::{NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse, WebviewBuilder},
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, PhysicalSize,
+    State, Webview, WebviewUrl, Window, WindowEvent,
 };
 
 /// Label of the child webview that renders muse.ai inside the main window.
@@ -32,6 +32,9 @@ const TOOLBAR_HEIGHT: f64 = 52.0;
 /// Height of the slim credit bar at the bottom of the browser view.
 /// The browser webview ends above it.
 const BOTTOM_BAR_HEIGHT: f64 = 28.0;
+/// Height of the popup bar shown above a popup sub-tab. The popup webview
+/// starts below toolbar + this bar.
+const POPUP_BAR_HEIGHT: f64 = 36.0;
 const START_URL: &str = "https://muse.ai";
 
 /// Hosts that may load INSIDE a profile webview: Muse itself, plus the
@@ -78,6 +81,30 @@ fn open_in_system_browser(url: &str) {
 fn open_credit_link() {
     open_in_system_browser("https://vidokun.com");
 }
+
+/// How camera / microphone / screen-capture requests from web content are
+/// answered. Without a handler the platform webviews handle these
+/// inconsistently (WebView2 and WebKitGTK deny silently), which is why
+/// voice/video features in Muse never even prompted.
+///
+/// - macOS: `Default` maps to WebKit's own permission prompt, and macOS
+///   TCC asks on top of it (the app's Info.plist carries the camera /
+///   microphone usage descriptions that make that prompt legal).
+/// - Windows / Linux: neither WebView2 nor WebKitGTK has a built-in
+///   prompt UI, so media capture is granted at the webview layer; the
+///   operating system's own privacy settings still apply.
+fn media_permission_response(kind: PermissionKind) -> PermissionResponse {
+    match kind {
+        PermissionKind::Camera | PermissionKind::Microphone | PermissionKind::DisplayCapture => {
+            if cfg!(target_os = "macos") {
+                PermissionResponse::Default
+            } else {
+                PermissionResponse::Allow
+            }
+        }
+        _ => PermissionResponse::Default,
+    }
+}
 const ACCENTS: [&str; 6] = ["coral", "teal", "amber", "violet", "blue", "green"];
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -107,7 +134,227 @@ pub struct AppState {
     profiles: Mutex<Vec<Profile>>,
     open_profile: Mutex<Option<String>>,
     browsers: Mutex<HashMap<String, Webview>>,
+    /// One popup sub-tab webview per profile (created on demand).
+    popups: Mutex<HashMap<String, Webview>>,
+    /// Current URL of each profile's popup sub-tab.
+    popup_urls: Mutex<HashMap<String, String>>,
     viewport_height: Mutex<Option<f64>>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PopupChanged {
+    profile_id: String,
+    url: Option<String>,
+    open: bool,
+}
+
+fn popup_label(profile_id: &str) -> String {
+    format!("popup-{}", &profile_id[..8.min(profile_id.len())])
+}
+
+/// Defer a popup request to the main thread: creating a webview from
+/// inside a navigation / new-window callback can deadlock on some
+/// platforms, so the actual work always happens on the main thread.
+fn request_popup(app: AppHandle, profile_id: String, url: tauri::Url) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let _ = open_popup(&handle, &profile_id, url);
+    });
+}
+
+/// Open (or reuse) the profile's popup sub-tab with the given URL.
+///
+/// The popup is a child webview that shares the profile's data store, so
+/// sign-in popups and linked pages keep the profile's session. It covers
+/// the browser area below a slim popup bar (rendered by the frontend)
+/// whose Close button dismisses it — Muelo handles popups itself instead
+/// of throwing them out to the system browser.
+fn open_popup(app: &AppHandle, profile_id: &str, url: tauri::Url) -> Result<(), String> {
+    let state = app
+        .try_state::<AppState>()
+        .ok_or_else(|| state_error())?;
+
+    if let Some(existing) = state
+        .popups
+        .lock()
+        .map_err(|_| state_error())?
+        .get(profile_id)
+        .cloned()
+    {
+        existing
+            .navigate(url.clone())
+            .map_err(|err| format!("Cannot navigate popup: {err}"))?;
+        if let Ok(mut urls) = state.popup_urls.lock() {
+            urls.insert(profile_id.to_string(), url.to_string());
+        }
+        emit_popup_changed(app, profile_id);
+        layout_browser(app);
+        return Ok(());
+    }
+
+    let window = app
+        .get_window("main")
+        .ok_or_else(|| "Main window not found".to_string())?;
+    let (width, height) = window_logical_size(&window)?;
+    let label = popup_label(profile_id);
+
+    let mut builder = WebviewBuilder::new(&label, WebviewUrl::External(url.clone()))
+        .incognito(false)
+        .on_permission_request(|_webview, kind| media_permission_response(kind));
+
+    // Inside the popup sub-tab the user is in control: any http(s) page
+    // may load here. Non-web schemes (mailto:, tel:, …) still go to the
+    // system, and a popup spawned by the popup reuses the same sub-tab.
+    builder = builder.on_navigation(|url| {
+        if url.scheme() == "about" || matches!(url.scheme(), "http" | "https") {
+            true
+        } else {
+            open_in_system_browser(url.as_str());
+            false
+        }
+    });
+    let nested_handle = app.clone();
+    let nested_label = label.clone();
+    builder = builder.on_new_window(move |url, _features| {
+        if matches!(url.scheme(), "http" | "https") {
+            let handle = nested_handle.clone();
+            let eval_handle = handle.clone();
+            let label = nested_label.clone();
+            let target =
+                serde_json::to_string(url.as_str()).unwrap_or_else(|_| "\"\"".into());
+            let _ = handle.run_on_main_thread(move || {
+                if let Some(webview) = eval_handle.get_webview(&label) {
+                    let _ = webview.eval(format!("window.location.assign({target});"));
+                }
+            });
+        } else {
+            open_in_system_browser(url.as_str());
+        }
+        NewWindowResponse::Deny
+    });
+    let tracked_id = profile_id.to_string();
+    builder = builder.on_page_load(move |webview, payload| {
+        if payload.event() == PageLoadEvent::Finished {
+            let handle = webview.app_handle();
+            if let Some(state) = handle.try_state::<AppState>() {
+                if let Ok(mut urls) = state.popup_urls.lock() {
+                    urls.insert(tracked_id.clone(), payload.url().to_string());
+                }
+            }
+            emit_popup_changed(&handle, &tracked_id);
+        }
+    });
+
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder.data_store_identifier(uuid_bytes(profile_id)?);
+    }
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        let data_dir = profile_dir(app, profile_id)?;
+        fs::create_dir_all(&data_dir)
+            .map_err(|err| format!("Cannot create profile data directory: {err}"))?;
+        builder = builder.data_directory(data_dir);
+    }
+
+    let popup = window
+        .add_child(
+            builder,
+            LogicalPosition::new(0.0, TOOLBAR_HEIGHT + POPUP_BAR_HEIGHT),
+            LogicalSize::new(
+                width,
+                (height - TOOLBAR_HEIGHT - POPUP_BAR_HEIGHT - BOTTOM_BAR_HEIGHT).max(1.0),
+            ),
+        )
+        .map_err(|err| format!("Cannot create popup webview: {err}"))?;
+
+    state
+        .popups
+        .lock()
+        .map_err(|_| state_error())?
+        .insert(profile_id.to_string(), popup);
+    if let Ok(mut urls) = state.popup_urls.lock() {
+        urls.insert(profile_id.to_string(), url.to_string());
+    }
+    emit_popup_changed(app, profile_id);
+    layout_browser(app);
+    Ok(())
+}
+
+fn close_popup_for(state: &AppState, profile_id: &str) {
+    let popup = {
+        let Ok(mut popups) = state.popups.lock() else {
+            return;
+        };
+        popups.remove(profile_id)
+    };
+    if let Some(popup) = popup {
+        let _ = popup.close();
+    }
+    if let Ok(mut urls) = state.popup_urls.lock() {
+        urls.remove(profile_id);
+    }
+}
+
+#[tauri::command]
+fn close_popup(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let current = state
+        .open_profile
+        .lock()
+        .map_err(|_| state_error())?
+        .clone()
+        .ok_or_else(|| "No profile is open".to_string())?;
+    close_popup_for(&state, &current);
+    emit_popup_changed(&app, &current);
+    layout_browser(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn get_popup(state: State<'_, AppState>, id: String) -> Option<String> {
+    state.popup_urls.lock().ok()?.get(&id).cloned()
+}
+
+#[tauri::command]
+fn open_popup_in_browser(state: State<'_, AppState>) -> Result<(), String> {
+    let current = state
+        .open_profile
+        .lock()
+        .map_err(|_| state_error())?
+        .clone()
+        .ok_or_else(|| "No profile is open".to_string())?;
+    let url = state
+        .popup_urls
+        .lock()
+        .map_err(|_| state_error())?
+        .get(&current)
+        .cloned()
+        .ok_or_else(|| "No popup is open".to_string())?;
+    open_in_system_browser(&url);
+    Ok(())
+}
+
+fn emit_popup_changed(app: &AppHandle, profile_id: &str) {
+    let (open, url) = app
+        .try_state::<AppState>()
+        .and_then(|state| {
+            let popups = state.popups.lock().ok()?;
+            let urls = state.popup_urls.lock().ok()?;
+            Some((
+                popups.contains_key(profile_id),
+                urls.get(profile_id).cloned(),
+            ))
+        })
+        .unwrap_or((false, None));
+    let _ = app.emit(
+        "popup-changed",
+        PopupChanged {
+            profile_id: profile_id.to_string(),
+            url,
+            open,
+        },
+    );
 }
 
 fn state_error() -> String {
@@ -296,12 +543,16 @@ async fn open_profile(
                     .map_err(|_| "Invalid start URL".to_string())?,
             ),
         )
-        .incognito(false);
+        .incognito(false)
+        .on_permission_request(|_webview, kind| media_permission_response(kind));
 
         // Muse is locked in: a main-frame navigation to any host outside
-        // the allowlist is blocked and the link is handed to the system
-        // browser instead, so the profile session never leaves Muse.
-        builder = builder.on_navigation(|url| {
+        // the allowlist is blocked, and the link opens in the profile's
+        // popup sub-tab instead (same data store, closable) — the profile
+        // session itself never leaves Muse.
+        let nav_app = app.clone();
+        let nav_profile = profile.id.clone();
+        builder = builder.on_navigation(move |url| {
             if url.scheme() == "about" {
                 return true;
             }
@@ -309,6 +560,8 @@ async fn open_profile(
                 Some(host) if is_allowed_in_app_host(host) => true,
                 _ => {
                     if matches!(url.scheme(), "http" | "https") {
+                        request_popup(nav_app.clone(), nav_profile.clone(), url.clone());
+                    } else {
                         open_in_system_browser(url.as_str());
                     }
                     false
@@ -316,31 +569,17 @@ async fn open_profile(
             }
         });
 
-        // A popup must never escape into a webview without the profile's
-        // store. Allowlisted popups (sign-in flows) load in this profile's
-        // webview; every other new-window link opens in the system browser.
-        let popup_handle = app.clone();
-        let popup_label = label.clone();
+        // Popups (window.open / target=_blank) open in the profile's popup
+        // sub-tab, which shares this profile's data store — sign-in popups
+        // keep working and the user closes the sub-tab when done.
+        let popup_app = app.clone();
+        let popup_profile = profile.id.clone();
         builder = builder.on_new_window(move |url, _features| {
-            let allowed = url
-                .host_str()
-                .map(is_allowed_in_app_host)
-                .unwrap_or(false);
-            if !allowed {
-                if matches!(url.scheme(), "http" | "https") {
-                    open_in_system_browser(url.as_str());
-                }
-                return NewWindowResponse::Deny;
+            if matches!(url.scheme(), "http" | "https") {
+                request_popup(popup_app.clone(), popup_profile.clone(), url);
+            } else {
+                open_in_system_browser(url.as_str());
             }
-            let handle = popup_handle.clone();
-            let eval_handle = handle.clone();
-            let label = popup_label.clone();
-            let target = serde_json::to_string(url.as_str()).unwrap_or_else(|_| "\"\"".into());
-            let _ = handle.run_on_main_thread(move || {
-                if let Some(webview) = eval_handle.get_webview(&label) {
-                    let _ = webview.eval(format!("window.location.assign({target});"));
-                }
-            });
             NewWindowResponse::Deny
         });
 
@@ -393,6 +632,11 @@ fn close_profile(app: AppHandle, state: State<'_, AppState>) -> Result<(), Strin
             park_webview(&app, webview);
         }
     }
+    if let Ok(popups) = state.popups.lock() {
+        for webview in popups.values() {
+            park_webview(&app, webview);
+        }
+    }
     let mut current = state.open_profile.lock().map_err(|_| state_error())?;
     *current = None;
     Ok(())
@@ -406,12 +650,21 @@ fn browser_nav(state: State<'_, AppState>, action: String) -> Result<(), String>
         .map_err(|_| state_error())?
         .clone()
         .ok_or_else(|| "No profile is open".to_string())?;
+    // While the popup sub-tab is on top, the toolbar's back / forward /
+    // reload buttons drive the popup, not the parked profile webview.
     let webview = state
-        .browsers
+        .popups
         .lock()
         .map_err(|_| state_error())?
         .get(&current)
         .cloned()
+        .or_else(|| {
+            state
+                .browsers
+                .lock()
+                .ok()
+                .and_then(|browsers| browsers.get(&current).cloned())
+        })
         .ok_or_else(|| "No profile is open".to_string())?;
 
     let script = match action.as_str() {
@@ -434,21 +687,17 @@ fn park_webview(app: &AppHandle, webview: &Webview) {
     }
 }
 
-fn activate(app: &AppHandle, state: &AppState, id: &str, webview: &Webview) {
-    if let Ok(browsers) = state.browsers.lock() {
-        for (profile_id, other) in browsers.iter() {
-            if profile_id != id {
-                park_webview(app, other);
-            }
-        }
-    }
-    layout_browser_physical(app, webview);
+fn activate(app: &AppHandle, state: &AppState, id: &str, _webview: &Webview) {
     if let Ok(mut current) = state.open_profile.lock() {
         *current = Some(id.to_string());
     }
+    // layout_browser parks every other profile's webviews and shows this
+    // profile's popup sub-tab instead of its main webview when one is open.
+    layout_browser(app);
 }
 
 fn close_profile_webview(state: &AppState, id: &str) {
+    close_popup_for(state, id);
     let webview = {
         let Ok(mut browsers) = state.browsers.lock() else {
             return;
@@ -486,6 +735,13 @@ fn window_logical_size(window: &Window) -> Result<(f64, f64), String> {
 /// window's scale factor keeps the webview glued to the toolbar's bottom
 /// edge on both 1x and 2x displays.
 fn layout_browser_physical(app: &AppHandle, webview: &Webview) {
+    layout_webview_physical(app, webview, 0.0);
+}
+
+/// Same physical-pixel layout as the profile webview, but the webview
+/// starts `extra_top` logical pixels lower (the popup sub-tab sits below
+/// the popup bar as well as the toolbar).
+fn layout_webview_physical(app: &AppHandle, webview: &Webview, extra_top: f64) {
     let Some(window) = app.get_window("main") else {
         return;
     };
@@ -504,7 +760,7 @@ fn layout_browser_physical(app: &AppHandle, webview: &Webview) {
         .and_then(|state| state.viewport_height.lock().ok().and_then(|guard| *guard))
         .map(|viewport| ((inner.height as f64 / scale) - viewport).max(0.0))
         .unwrap_or(0.0);
-    let top_physical = ((TOOLBAR_HEIGHT + inset) * scale).round() as i32;
+    let top_physical = ((TOOLBAR_HEIGHT + extra_top + inset) * scale).round() as i32;
     // Leave room at the bottom for the credit bar, which lives in the main
     // webview's page and must stay visible below the browser webview.
     let bottom_physical = (BOTTOM_BAR_HEIGHT * scale).round() as u32;
@@ -527,14 +783,31 @@ fn layout_browser(app: &AppHandle) {
         };
         guard.clone()
     };
-    let Ok(browsers) = state.browsers.lock() else {
-        return;
-    };
-    for (profile_id, webview) in browsers.iter() {
-        if current.as_deref() == Some(profile_id.as_str()) {
-            layout_browser_physical(app, webview);
-        } else {
-            park_webview(app, webview);
+    // The open profile shows its popup sub-tab on top when one exists;
+    // its main webview is parked underneath until the popup closes.
+    let open_popup = current.as_ref().and_then(|id| {
+        state
+            .popups
+            .lock()
+            .ok()
+            .and_then(|popups| popups.get(id).cloned())
+    });
+    if let Ok(browsers) = state.browsers.lock() {
+        for (profile_id, webview) in browsers.iter() {
+            if current.as_deref() == Some(profile_id.as_str()) && open_popup.is_none() {
+                layout_browser_physical(app, webview);
+            } else {
+                park_webview(app, webview);
+            }
+        }
+    }
+    if let Ok(popups) = state.popups.lock() {
+        for (profile_id, webview) in popups.iter() {
+            if current.as_deref() == Some(profile_id.as_str()) {
+                layout_webview_physical(app, webview, POPUP_BAR_HEIGHT);
+            } else {
+                park_webview(app, webview);
+            }
         }
     }
 }
@@ -688,6 +961,8 @@ pub fn run() {
                 profiles: Mutex::new(profiles),
                 open_profile: Mutex::new(None),
                 browsers: Mutex::new(HashMap::new()),
+                popups: Mutex::new(HashMap::new()),
+                popup_urls: Mutex::new(HashMap::new()),
                 viewport_height: Mutex::new(None),
             });
             install_resize_handler(app.handle());
@@ -702,7 +977,10 @@ pub fn run() {
             open_profile,
             close_profile,
             browser_nav,
-            open_credit_link
+            open_credit_link,
+            close_popup,
+            get_popup,
+            open_popup_in_browser
         ])
         .run(tauri::generate_context!())
         .expect("error while running Easy Login Muse");
@@ -726,6 +1004,27 @@ mod tests {
         assert!(uuid_bytes("not-a-uuid").is_err());
         assert!(uuid_bytes("../../../../etc/passwd").is_err());
         assert!(!is_uuid("00000000-0000-4000-8000-00000000000/"));
+    }
+
+    #[test]
+    fn media_permissions_are_answered_deliberately() {
+        // Non-media kinds always fall through to the platform default.
+        assert_eq!(
+            media_permission_response(PermissionKind::Notifications),
+            PermissionResponse::Default
+        );
+        // Media capture: macOS prompts (WebKit + TCC); other platforms
+        // have no prompt UI, so the webview layer grants it.
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            media_permission_response(PermissionKind::Camera),
+            PermissionResponse::Default
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(
+            media_permission_response(PermissionKind::Camera),
+            PermissionResponse::Allow
+        );
     }
 
     #[test]

@@ -23,6 +23,7 @@ const ui = {
   opening: false,
   openIds: new Set(),
   toastTimer: null,
+  popupUrl: null,
 };
 
 const dom = {
@@ -33,6 +34,8 @@ const dom = {
   modalRoot: document.getElementById("modal-root"),
   toast: document.getElementById("toast"),
   tabStrip: document.getElementById("tab-strip"),
+  popupBar: document.getElementById("popup-bar"),
+  popupUrl: document.getElementById("popup-url"),
 };
 
 /* ------------------------------------------------------------- helpers */
@@ -201,6 +204,7 @@ async function openProfile(id) {
     ui.openIds.add(profile.id);
     renderToolbar();
     showBrowser();
+    await syncPopup();
   } catch (error) {
     showToast(`Cannot open profile: ${errorMessage(error)}`);
   } finally {
@@ -215,8 +219,46 @@ async function closeProfile() {
     showToast(`Cannot close profile: ${errorMessage(error)}`);
   }
   ui.current = null;
+  ui.popupUrl = null;
+  renderPopup();
   showHome();
   await refresh();
+}
+
+/* ------------------------------------------------------------- popup */
+
+// The popup sub-tab is a native webview owned by Rust; this bar is only
+// its chrome. Rust emits `popup-changed` whenever a popup opens, navigates
+// or closes, and get_popup re-syncs the bar after tab switches.
+function renderPopup() {
+  const show = Boolean(ui.current && ui.popupUrl);
+  dom.popupBar.hidden = !show;
+  dom.popupUrl.textContent = show ? ui.popupUrl : "";
+  dom.popupUrl.title = show ? ui.popupUrl : "";
+}
+
+async function syncPopup() {
+  if (!ui.current) {
+    ui.popupUrl = null;
+    renderPopup();
+    return;
+  }
+  try {
+    ui.popupUrl = await invoke("get_popup", { id: ui.current.id });
+  } catch {
+    ui.popupUrl = null;
+  }
+  renderPopup();
+}
+
+async function closePopup() {
+  try {
+    await invoke("close_popup");
+  } catch (error) {
+    showToast(`Cannot close popup: ${errorMessage(error)}`);
+  }
+  ui.popupUrl = null;
+  renderPopup();
 }
 
 async function navigate(action) {
@@ -469,6 +511,21 @@ function bindEvents() {
       invoke("open_credit_link").catch(() => {});
     });
   });
+
+  document.getElementById("popup-close").addEventListener("click", closePopup);
+  document.getElementById("popup-external").addEventListener("click", () => {
+    invoke("open_popup_in_browser").catch((error) => {
+      showToast(`Cannot open in browser: ${errorMessage(error)}`);
+    });
+  });
+
+  const { listen } = window.__TAURI__.event;
+  listen("popup-changed", (event) => {
+    const payload = event.payload;
+    if (!ui.current || payload.profileId !== ui.current.id) return;
+    ui.popupUrl = payload.open ? payload.url : null;
+    renderPopup();
+  }).catch(() => {});
 
   document.querySelectorAll("[data-nav]").forEach((button) => {
     button.innerHTML = ICONS[button.dataset.nav];

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSCameraUsageDescription</key>
+	<string>Muelo lets a Muse session use your camera when you start a video or camera feature inside Muse.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Muelo lets a Muse session use your microphone when you use voice or audio features inside Muse.</string>
+</dict>
+</plist>

@@ -22,7 +22,8 @@ Switching accounts works like switching browser tabs — because that's exactly 
 
 - **Strict per-profile isolation** — on macOS each profile gets its own `WKWebsiteDataStore`; on Windows and Linux its own dedicated WebView data directory. Profiles never share cookies or storage.
 - **Real tabs** — every profile is a tab in the top strip. One click switches; sessions stay alive in the background. The strip scrolls sideways when you have many profiles.
-- **Locked to Muse** — a profile session can only navigate inside `muse.ai` (plus the sign-in providers its login flow needs). Any other link opens in your default browser instead of dragging the session away.
+- **Locked to Muse, popups included** — a profile session can only navigate inside `muse.ai` (plus the sign-in providers its login flow needs). Links and popups that point elsewhere open in a closable **popup sub-tab** inside Muelo — same profile session, never dragging the main tab away — with an "Open in browser" escape hatch on its bar.
+- **Voice, video and uploads work** — camera/microphone permission requests are answered the standard way (WebKit's prompt plus the macOS system prompt on Mac; granted at the webview layer on Windows/Linux, where no prompt UI exists), and files can be dragged & dropped straight onto Muse's upload areas.
 - **Lightweight** — a single small native app (Tauri), no Electron, no bundled Chromium. It uses the webview your OS already ships.
 - **Follows your system** — light and dark appearance, with a soft, friendly design language and a colour accent per profile.
 - **Private by design** — no account, no telemetry, no sync. Profiles live only on your machine.
@@ -91,7 +92,8 @@ Muelo is a thin Tauri shell. The profile grid and tab strip are plain HTML/CSS/J
 
 - **Isolation** — macOS: one `WKWebsiteDataStore` per profile UUID. Windows/Linux: one WebView data directory per profile under the app data folder. Deleting a profile deletes its store with it.
 - **Tabs, not windows** — inactive profile webviews are parked off-screen rather than closed, which is what makes switching lossless: no reloads, no lost drafts.
-- **Navigation lock** — main-frame navigations and popups are checked against an allowlist (`muse.ai` and the sign-in providers: Google, Apple, Microsoft, Meta, GitHub). Allowed popups load inside the same profile's webview; everything else is handed to your default browser, and the in-app navigation is blocked.
+- **Navigation lock + popup sub-tabs** — main-frame navigations are checked against an allowlist (`muse.ai` and the sign-in providers: Google, Apple, Microsoft, Meta, GitHub); anything else is blocked in the main tab. Popups and off-allowlist links open in a per-profile popup sub-tab that shares the profile's data store, sits under a slim bar showing its URL, and closes with one click — the main session stays exactly where it was.
+- **Media permissions** — profile and popup webviews answer camera/microphone/display-capture requests deliberately instead of relying on each platform webview's inconsistent defaults; the macOS bundle declares the camera/microphone usage descriptions (and entitlements) those system prompts require.
 - **Profiles on disk** — a small `profiles.json` (names and accents only — never credentials) in the app data directory. All session data belongs to the webview stores above.
 
 ## Build from source
